@@ -7,7 +7,14 @@ import { ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
 import { MonthlyExpenseTrendChart } from './CustomChart';
 import { DoubleConsentDeleteModal } from './DoubleConsentDeleteModal';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
-import { renameExpenseCategoryInUserData, migrateLocalBudgetsCategory } from '../utils/categoryUtils';
+import {
+  renameExpenseCategoryInUserData,
+  removeExpenseCategoryFromUserData,
+  migrateLocalBudgetsCategory,
+  buildCategoryMonthLaunchKeySet,
+  getEffectiveMonthlyCategoryBudgets,
+  getEffectiveMonthExpenseBudget,
+} from '../utils/categoryUtils';
 import { exportExpensesToPdf, exportMonthlySummaryToPdf } from '../utils/pdfExport';
 import dayjs from 'dayjs';
 import isoWeek from 'dayjs/plugin/isoWeek';
@@ -845,6 +852,9 @@ export const ReceitasPage: React.FC<PageProps> = ({ userData, onUpdateUserData }
                         {userData.incomeCategories.map(cat => (
                           <option key={cat} value={cat}>{cat}</option>
                         ))}
+                        {editingIncomeId && category && !userData.incomeCategories.includes(category) && (
+                          <option key={category} value={category}>{category} (Histórico)</option>
+                        )}
                       </select>
                     </div>
                     <div>
@@ -2216,11 +2226,10 @@ export const DespesasPage: React.FC<PageProps> = ({
   };
 
   const handleDeleteCategory = async (catToDelete: string) => {
-    const updated = userData.expenseCategories.filter(cat => cat !== catToDelete);
+    const updates = removeExpenseCategoryFromUserData(userData, catToDelete);
+    const updated = updates.expenseCategories || userData.expenseCategories.filter(cat => cat !== catToDelete);
     try {
-      await onUpdateUserData({
-        expenseCategories: updated
-      });
+      await onUpdateUserData(updates);
       if (category === catToDelete) {
         setCategory(updated[0] || '');
       }
@@ -2759,6 +2768,9 @@ export const DespesasPage: React.FC<PageProps> = ({
                         {sortedExpenseCategories.map(cat => (
                           <option key={cat} value={cat}>{cat}</option>
                         ))}
+                        {editingExpenseId && category && !sortedExpenseCategories.includes(category) && (
+                          <option key={category} value={category}>{category} (Histórico)</option>
+                        )}
                       </select>
                     </div>
                     <div>
@@ -3360,6 +3372,24 @@ export const DespesasPage: React.FC<PageProps> = ({
                             {cat}
                           </option>
                         ))}
+                        {Array.from(
+                          new Set<string>(
+                            userData.expenses
+                              .filter(e => {
+                                if (!e.category || sortedExpenseCategories.includes(e.category)) return false;
+                                if (selectedYear !== 'all' && (!e.date || !e.date.startsWith(selectedYear))) return false;
+                                if (selectedMonth !== 'all' && (!e.date || !e.date.startsWith(selectedMonth))) return false;
+                                return true;
+                              })
+                              .map(e => e.category)
+                          )
+                        )
+                          .sort((a, b) => a.localeCompare(b, 'pt-BR', { sensitivity: 'base' }))
+                          .map(histCat => (
+                            <option key={`hist-${histCat}`} value={histCat}>
+                              {histCat} (Histórico)
+                            </option>
+                          ))}
                       </select>
                       <span className="absolute inset-y-0 left-0 flex items-center pl-2.5 pointer-events-none">
                         <Tag className="h-3.5 w-3.5 text-slate-400" />
@@ -4409,17 +4439,28 @@ export const ResumoMensalPage: React.FC<PageProps> = ({ userData, userProfile, o
       categoryColorMap[cat] = CATEGORY_COLORS[idx % CATEGORY_COLORS.length];
     });
 
+    const activeExpenseSet = new Set<string>(userData.expenseCategories || []);
+    const launchKeySet = buildCategoryMonthLaunchKeySet(userData.expenses);
+    const effectiveCategoryBudgets = getEffectiveMonthlyCategoryBudgets(
+      selectedYear,
+      selectedMonth,
+      budget?.categoryBudgets,
+      userData.expenseCategories,
+      launchKeySet
+    );
+
     // Categorias ativas cadastradas em userData.expenseCategories
-    // Além disso, inclui qualquer categoria que porventura possua valor orçado no mês para não deixar nada de fora
+    // + categorias apagadas apenas se houver lançamentos reais neste mês/ano (histórico)
     const allCategoryNames = Array.from(
       new Set([
         ...userData.expenseCategories,
-        ...(budget?.categoryBudgets?.map(cb => cb.category) || [])
+        ...expenses.map(e => e.category).filter(Boolean),
+        ...effectiveCategoryBudgets.map(cb => cb.category)
       ])
     ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
 
     const categoriesTableData = allCategoryNames.map(cat => {
-      const catBudget = budget?.categoryBudgets?.find(cb => cb.category === cat);
+      const catBudget = effectiveCategoryBudgets.find(cb => cb.category === cat);
       const budgetedValue = Number(catBudget?.budgetedValue || 0);
 
       const realizedValue = expenses
@@ -4433,22 +4474,24 @@ export const ResumoMensalPage: React.FC<PageProps> = ({ userData, userProfile, o
         budgetedValue,
         realizedValue,
         balanceValue,
+        isHistoricalDeleted: !activeExpenseSet.has(cat),
         color: categoryColorMap[cat] || '#94A3B8'
       };
     });
 
-    // Total Orçado do Mês: exatamente a soma dos valores orçados de todas as categorias na matriz orçamentária do mês
-    // ou o expenseBudget cadastrado no planejamento anual daquele mês
+    // Total Orçado do Mês: soma efetiva considerando categorias ativas e histórico com lançamentos
     const calculatedSumBudget = categoriesTableData.reduce((sum, item) => sum + item.budgetedValue, 0);
-    const sumBudget = (budget?.expenseBudget !== undefined && budget.expenseBudget > 0 && Math.abs(budget.expenseBudget - calculatedSumBudget) > 0.005)
-      ? budget.expenseBudget
-      : calculatedSumBudget;
+    const hasCategoryBudgets = Boolean(budget?.categoryBudgets && budget.categoryBudgets.length > 0);
+    const sumBudget = hasCategoryBudgets
+      ? calculatedSumBudget
+      : (budget?.expenseBudget !== undefined && budget.expenseBudget > 0 ? budget.expenseBudget : 0);
 
     const budgetedCategoriesList = categoriesTableData
       .map(item => ({
         name: item.category,
         value: item.budgetedValue,
         percentage: sumBudget > 0 ? (item.budgetedValue / sumBudget) * 100 : 0,
+        isHistoricalDeleted: item.isHistoricalDeleted,
         color: item.color
       }))
       .sort((a, b) => {
@@ -4463,6 +4506,7 @@ export const ResumoMensalPage: React.FC<PageProps> = ({ userData, userProfile, o
         name: item.category,
         value: item.realizedValue,
         percentage: sumExpense > 0 ? (item.realizedValue / sumExpense) * 100 : 0,
+        isHistoricalDeleted: item.isHistoricalDeleted,
         color: item.color
       }))
       .sort((a, b) => {
@@ -4920,8 +4964,13 @@ export const ResumoMensalPage: React.FC<PageProps> = ({ userData, userProfile, o
                     title={`Clique para ver todos os lançamentos de ${item.category}`}
                   >
                     <td className="py-3 font-bold break-words whitespace-normal leading-tight">
-                      <span className="text-blue-600 dark:text-blue-400 group-hover:underline group-hover:text-blue-700 dark:group-hover:text-blue-300 flex items-center gap-1.5 font-bold">
-                        {item.category}
+                      <span className="text-blue-600 dark:text-blue-400 group-hover:underline group-hover:text-blue-700 dark:group-hover:text-blue-300 flex items-center flex-wrap gap-1.5 font-bold">
+                        <span>{item.category}</span>
+                        {item.isHistoricalDeleted && (
+                          <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400 no-underline">
+                            Histórico
+                          </span>
+                        )}
                       </span>
                     </td>
                     <td className={`py-3 text-right font-mono ${isZeroBudget ? 'text-slate-400 dark:text-slate-500 font-normal' : 'text-slate-800 dark:text-white font-bold'}`}>
@@ -5139,7 +5188,7 @@ export const ResumoMensalPage: React.FC<PageProps> = ({ userData, userProfile, o
                       <div className="flex items-center gap-2 min-w-0 pr-2">
                         <span className="h-3 w-3 rounded-full flex-shrink-0" style={{ backgroundColor: item.color }} />
                         <span className={`truncate ${isSelected ? 'font-bold text-red-950 dark:text-red-100' : 'font-medium text-slate-700 dark:text-slate-200'}`} title={item.name}>
-                          {item.name}
+                          {item.name}{item.isHistoricalDeleted ? ' (Histórico)' : ''}
                         </span>
                       </div>
                       <div className="flex items-center gap-1.5 flex-shrink-0 font-mono text-right">
@@ -6138,14 +6187,17 @@ export const ResumoAnualPage: React.FC<PageProps> = ({ userData }) => {
       yearIncomes += monthIncomes;
       yearExpenses += monthExpenses;
 
-      // Find monthly planning budgets if registered
+      // Find monthly planning budgets if registered (excluindo categorias apagadas sem lançamentos no mês)
       const yearPlan = userData.annualPlanning?.find(p => p.year === selectedYear);
       const budget = yearPlan?.monthlyBudgets?.find(b => b.month === idx);
-      
-      const hasDetailedBudgets = budget?.categoryBudgets && budget.categoryBudgets.length > 0;
-      const plannedExp = hasDetailedBudgets
-        ? budget.categoryBudgets.reduce((sum, item) => sum + item.budgetedValue, 0)
-        : (budget?.expenseBudget || 0);
+      const launchKeySet = buildCategoryMonthLaunchKeySet(userData.expenses);
+      const plannedExp = getEffectiveMonthExpenseBudget(
+        selectedYear,
+        idx,
+        budget,
+        userData.expenseCategories,
+        launchKeySet
+      );
 
       yearPlannedExpenses += plannedExp;
 
@@ -6166,7 +6218,7 @@ export const ResumoAnualPage: React.FC<PageProps> = ({ userData }) => {
       balance: yearPlannedExpenses - yearExpenses,
       monthlySummary
     };
-  }, [userData.incomes, userData.expenses, userData.annualPlanning, selectedYear]);
+  }, [userData.incomes, userData.expenses, userData.annualPlanning, userData.expenseCategories, selectedYear]);
 
   // Despesas detalhadas do mês selecionado no popup
   const monthExpenses = useMemo(() => {
@@ -6190,9 +6242,18 @@ export const ResumoAnualPage: React.FC<PageProps> = ({ userData }) => {
     if (selectedMonthModal === null) return [];
     const yearPlan = userData.annualPlanning?.find(p => p.year === selectedYear);
     const budget = yearPlan?.monthlyBudgets?.find(b => b.month === selectedMonthModal);
+    const activeSet = new Set<string>(userData.expenseCategories || []);
+    const launchKeySet = buildCategoryMonthLaunchKeySet(userData.expenses);
+    const effectiveBudgets = getEffectiveMonthlyCategoryBudgets(
+      selectedYear,
+      selectedMonthModal,
+      budget?.categoryBudgets,
+      userData.expenseCategories,
+      launchKeySet
+    );
 
     const categoriesSet = new Set<string>(userData.expenseCategories || []);
-    budget?.categoryBudgets?.forEach(cb => {
+    effectiveBudgets.forEach(cb => {
       if (cb.category) categoriesSet.add(cb.category);
     });
     monthExpenses.forEach(e => {
@@ -6201,7 +6262,7 @@ export const ResumoAnualPage: React.FC<PageProps> = ({ userData }) => {
 
     return Array.from(categoriesSet)
       .map(cat => {
-        const catBudget = budget?.categoryBudgets?.find(cb => cb.category === cat);
+        const catBudget = effectiveBudgets.find(cb => cb.category === cat);
         const budgetedValue = catBudget?.budgetedValue || 0;
         const realizedValue = monthExpenses
           .filter(exp => exp.category === cat)
@@ -6212,11 +6273,12 @@ export const ResumoAnualPage: React.FC<PageProps> = ({ userData }) => {
           category: cat,
           budgetedValue,
           realizedValue,
-          balanceValue
+          balanceValue,
+          isHistoricalDeleted: !activeSet.has(cat)
         };
       })
       .sort((a, b) => a.category.localeCompare(b.category, 'pt-BR'));
-  }, [userData.annualPlanning, userData.expenseCategories, selectedYear, selectedMonthModal, monthExpenses]);
+  }, [userData.annualPlanning, userData.expenseCategories, userData.expenses, selectedYear, selectedMonthModal, monthExpenses]);
 
   const modalTotals = useMemo(() => {
     const sumBudget = monthCategoriesData.reduce((acc, curr) => acc + curr.budgetedValue, 0);
@@ -6475,6 +6537,11 @@ export const ResumoAnualPage: React.FC<PageProps> = ({ userData }) => {
                                   <div className="flex items-center gap-1.5">
                                     <span className="h-2 w-2 rounded-full bg-blue-500 shrink-0" />
                                     <span className="truncate">{item.category}</span>
+                                    {item.isHistoricalDeleted && (
+                                      <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400 shrink-0">
+                                        Histórico
+                                      </span>
+                                    )}
                                   </div>
                                 </td>
                                 <td className={`py-2.5 px-2 text-right font-mono ${
@@ -8712,6 +8779,7 @@ export const PlanejamentoAnualPage: React.FC<PageProps> = ({ userData, onUpdateU
 
     const yearPlanIdx = userData.annualPlanning.findIndex(p => p.year === selectedYear);
     const existingYearPlan = yearPlanIdx !== -1 ? userData.annualPlanning[yearPlanIdx] : null;
+    const launchKeySet = buildCategoryMonthLaunchKeySet(userData.expenses);
 
     const monthlyBudgets = Array.from({ length: 12 }, (_, monthIdx) => {
       const existingMb = existingYearPlan?.monthlyBudgets.find(b => b.month === monthIdx);
@@ -8727,10 +8795,14 @@ export const PlanejamentoAnualPage: React.FC<PageProps> = ({ userData, onUpdateU
         }
       });
 
-      // Preserva orçamentos de categorias que porventura existam no registro mas não estejam na lista ativa
+      // Preserva no histórico apenas categorias apagadas que possuam lançamentos reais naquele mês
       if (existingMb?.categoryBudgets) {
         existingMb.categoryBudgets.forEach(oldCb => {
-          if (!categories.includes(oldCb.category) && oldCb.budgetedValue > 0) {
+          if (
+            !categories.includes(oldCb.category) &&
+            oldCb.budgetedValue > 0 &&
+            launchKeySet.has(`${selectedYear}-${monthIdx}__${oldCb.category}`)
+          ) {
             categoryBudgetsList.push(oldCb);
             monthSum += oldCb.budgetedValue;
           }
@@ -9536,7 +9608,8 @@ export const ListManagerPage: React.FC<{
   placeholder: string;
   onUpdateItems: (newItems: string[]) => Promise<void> | void;
   onRenameItem?: (oldVal: string, newVal: string) => Promise<void> | void;
-}> = ({ title, description, items, placeholder, onUpdateItems, onRenameItem }) => {
+  onDeleteItem?: (val: string) => Promise<void> | void;
+}> = ({ title, description, items, placeholder, onUpdateItems, onRenameItem, onDeleteItem }) => {
   const [newVal, setNewVal] = useState('');
   const [editingItem, setEditingItem] = useState<string | null>(null);
   const [editValue, setEditValue] = useState('');
@@ -9564,7 +9637,11 @@ export const ListManagerPage: React.FC<{
     if (isSaving) return;
     setIsSaving(true);
     try {
-      await onUpdateItems(items.filter(item => item !== itemToDelete));
+      if (onDeleteItem) {
+        await onDeleteItem(itemToDelete);
+      } else {
+        await onUpdateItems(items.filter(item => item !== itemToDelete));
+      }
     } catch {
       // Falha tratada pelo popup centralizado de erro de conexão
     } finally {

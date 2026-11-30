@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { UserData } from '../types';
+import { buildCategoryMonthLaunchKeySet, getEffectiveMonthExpenseBudget } from '../utils/categoryUtils';
 import {
   AnnualComparisonChart,
   TopItemsBarChart,
@@ -418,6 +419,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ userData, onNavigate }) =>
     };
   }, [userData.incomes, userData.expenses, selectedKpiYear, selectedKpiMonth]);
 
+  const launchKeySet = useMemo(() => buildCategoryMonthLaunchKeySet(userData.expenses), [userData.expenses]);
+
   // Calculate Total Budgeted based on annual planning and selected filters
   const totalBudgeted = useMemo(() => {
     const plans = selectedKpiYear === 'all'
@@ -428,16 +431,18 @@ export const Dashboard: React.FC<DashboardProps> = ({ userData, onNavigate }) =>
     plans.forEach(plan => {
       plan.monthlyBudgets.forEach(mb => {
         if (selectedKpiMonth === 'all' || mb.month === parseInt(selectedKpiMonth, 10)) {
-          if (mb.categoryBudgets && mb.categoryBudgets.length > 0) {
-            total += mb.categoryBudgets.reduce((sum, cb) => sum + (cb.budgetedValue || 0), 0);
-          } else {
-            total += (mb.expenseBudget || 0);
-          }
+          total += getEffectiveMonthExpenseBudget(
+            plan.year,
+            mb.month,
+            mb,
+            userData.expenseCategories,
+            launchKeySet
+          );
         }
       });
     });
     return total;
-  }, [userData.annualPlanning, selectedKpiYear, selectedKpiMonth]);
+  }, [userData.annualPlanning, userData.expenseCategories, launchKeySet, selectedKpiYear, selectedKpiMonth]);
 
   // 2. Aggregate Incomes, Expenses, and Budgeted for the last 5 Years (Current year first on the left, then descending)
   const annualData = useMemo(() => {
@@ -454,11 +459,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ userData, onNavigate }) =>
       let yearBudgeted = 0;
       if (yearPlan) {
         yearPlan.monthlyBudgets.forEach(mb => {
-          if (mb.categoryBudgets && mb.categoryBudgets.length > 0) {
-            yearBudgeted += mb.categoryBudgets.reduce((s, cb) => s + (cb.budgetedValue || 0), 0);
-          } else {
-            yearBudgeted += (mb.expenseBudget || 0);
-          }
+          yearBudgeted += getEffectiveMonthExpenseBudget(
+            year,
+            mb.month,
+            mb,
+            userData.expenseCategories,
+            launchKeySet
+          );
         });
       }
 
@@ -469,7 +476,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ userData, onNavigate }) =>
         expense: yearExpenses
       };
     });
-  }, [userData, fiveYears]);
+  }, [userData, fiveYears, launchKeySet]);
 
   // Monthly comparison data for budgeted vs realized expenses vs balance
   const monthlyExpenseComparisonData = useMemo(() => {
@@ -482,14 +489,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ userData, onNavigate }) =>
     
     return months.map((monthName, idx) => {
       const monthBudget = yearPlan?.monthlyBudgets.find(b => b.month === idx);
-      let budgeted = 0;
-      if (monthBudget) {
-        if (monthBudget.categoryBudgets && monthBudget.categoryBudgets.length > 0) {
-          budgeted = monthBudget.categoryBudgets.reduce((s, cb) => s + (cb.budgetedValue || 0), 0);
-        } else {
-          budgeted = monthBudget.expenseBudget || 0;
-        }
-      }
+      const budgeted = getEffectiveMonthExpenseBudget(
+        budgetComparisonYear,
+        idx,
+        monthBudget,
+        userData.expenseCategories,
+        launchKeySet
+      );
       
       const realized = userData.expenses
         .filter(exp => {

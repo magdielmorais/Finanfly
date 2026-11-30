@@ -108,3 +108,155 @@ export function migrateLocalBudgetsCategory(
   }
   return next;
 }
+
+/**
+ * Extrai ano e mês (0-11) de datas no formato YYYY-MM-DD ou DD/MM/YYYY.
+ */
+export function extractYearMonthFromDate(dateStr?: string): { year: number; month: number } | null {
+  if (!dateStr || typeof dateStr !== 'string') return null;
+  const trimmed = dateStr.trim();
+  if (trimmed.includes('/')) {
+    const parts = trimmed.split('/');
+    if (parts.length === 3) {
+      const y = parseInt(parts[2].slice(0, 4), 10);
+      const m = parseInt(parts[1], 10) - 1;
+      if (Number.isInteger(y) && Number.isInteger(m) && m >= 0 && m <= 11) {
+        return { year: y, month: m };
+      }
+    }
+  } else if (trimmed.includes('-')) {
+    const parts = trimmed.split('-');
+    if (parts.length >= 2) {
+      const y = parseInt(parts[0], 10);
+      const m = parseInt(parts[1], 10) - 1;
+      if (Number.isInteger(y) && Number.isInteger(m) && m >= 0 && m <= 11) {
+        return { year: y, month: m };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Retorna um Set com chaves `${year}-${month}__${category}` para todos os meses que possuem
+ * pelo menos um lançamento real em `expenses`.
+ */
+export function buildCategoryMonthLaunchKeySet(expenses: UserData['expenses'] | undefined): Set<string> {
+  const set = new Set<string>();
+  for (const exp of expenses || []) {
+    if (!exp?.category) continue;
+    const ym = extractYearMonthFromDate(exp.date);
+    if (ym) {
+      set.add(`${ym.year}-${ym.month}__${exp.category}`);
+    }
+  }
+  return set;
+}
+
+/**
+ * Filtra os orçamentos por categoria de um mês considerando apenas:
+ * - categorias ativas cadastradas em `expenseCategories`, OU
+ * - categorias já apagadas que possuam lançamentos reais naquele mês/ano (histórico).
+ */
+export function getEffectiveMonthlyCategoryBudgets(
+  year: number,
+  month: number,
+  categoryBudgets: { category: string; budgetedValue: number }[] | undefined,
+  activeExpenseCategories: string[] | undefined,
+  launchKeySet: Set<string>
+): { category: string; budgetedValue: number }[] {
+  if (!Array.isArray(categoryBudgets) || categoryBudgets.length === 0) {
+    return [];
+  }
+  const activeSet = new Set(activeExpenseCategories || []);
+  return categoryBudgets.filter(
+    cb => activeSet.has(cb.category) || launchKeySet.has(`${year}-${month}__${cb.category}`)
+  );
+}
+
+/**
+ * Calcula o valor orçado efetivo do mês, ignorando categorias apagadas que não tenham
+ * lançamentos naquele mês/ano.
+ */
+export function getEffectiveMonthExpenseBudget(
+  year: number,
+  month: number,
+  mb: { expenseBudget?: number; categoryBudgets?: { category: string; budgetedValue: number }[] } | undefined,
+  activeExpenseCategories: string[] | undefined,
+  launchKeySet: Set<string>
+): number {
+  if (!mb) return 0;
+  if (Array.isArray(mb.categoryBudgets) && mb.categoryBudgets.length > 0) {
+    const effective = getEffectiveMonthlyCategoryBudgets(
+      year,
+      month,
+      mb.categoryBudgets,
+      activeExpenseCategories,
+      launchKeySet
+    );
+    return effective.reduce((sum, cb) => sum + (Number(cb.budgetedValue) || 0), 0);
+  }
+  return Number(mb.expenseBudget || 0);
+}
+
+/**
+ * Remove uma categoria de despesas do cadastro ativo (`expenseCategories`) para que não
+ * apareça em lançamentos atuais e futuros.
+ * No planejamento anual (`annualPlanning`), preserva o registro da categoria APENAS nos
+ * meses que possuem lançamentos reais dela em `expenses` (mantendo o histórico fiel) e
+ * remove nos meses sem lançamentos, recalculando o `expenseBudget` mensal.
+ */
+export function removeExpenseCategoryFromUserData(
+  userData: UserData,
+  categoryToRemove: string
+): Partial<UserData> {
+  const trimmed = categoryToRemove.trim();
+  const updatedCategories = (userData.expenseCategories || []).filter(cat => cat !== trimmed);
+
+  if (!trimmed) {
+    return { expenseCategories: updatedCategories };
+  }
+
+  const launchKeySet = buildCategoryMonthLaunchKeySet(userData.expenses);
+  let annualPlanningChanged = false;
+
+  const updatedAnnualPlanning: AnnualPlanning[] = (userData.annualPlanning || []).map(plan => {
+    let planChanged = false;
+    const updatedMonthlyBudgets = (plan.monthlyBudgets || []).map(mb => {
+      if (!mb.categoryBudgets || mb.categoryBudgets.length === 0) {
+        return mb;
+      }
+      const hasLaunchesInThisMonth = launchKeySet.has(`${plan.year}-${mb.month}__${trimmed}`);
+      if (hasLaunchesInThisMonth) {
+        // Mantém no histórico do mês que possui lançamentos
+        return mb;
+      }
+      const filteredCategoryBudgets = mb.categoryBudgets.filter(cb => cb.category !== trimmed);
+      if (filteredCategoryBudgets.length === mb.categoryBudgets.length) {
+        return mb;
+      }
+      planChanged = true;
+      annualPlanningChanged = true;
+      const nextExpenseBudget = filteredCategoryBudgets.reduce(
+        (sum, cb) => sum + (Number(cb.budgetedValue) || 0),
+        0
+      );
+      return {
+        ...mb,
+        expenseBudget: nextExpenseBudget,
+        categoryBudgets: filteredCategoryBudgets,
+      };
+    });
+
+    return planChanged
+      ? { ...plan, monthlyBudgets: updatedMonthlyBudgets }
+      : plan;
+  });
+
+  return {
+    expenseCategories: updatedCategories,
+    ...(annualPlanningChanged ? { annualPlanning: updatedAnnualPlanning } : {}),
+  };
+}
+
+

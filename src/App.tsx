@@ -4,7 +4,7 @@ import { UserProfile, UserData } from './types';
 import { Login } from './components/Login';
 import { FinanFlyLogo } from './components/FinanFlyLogo';
 import { getUserInitials } from './utils/userUtils';
-import { renameExpenseCategoryInUserData } from './utils/categoryUtils';
+import { renameExpenseCategoryInUserData, removeExpenseCategoryFromUserData } from './utils/categoryUtils';
 import { isUserSubscriptionActive } from './utils/subscriptionUtils';
 import { FloatingMenuButton } from './components/FloatingMenuButton';
 import { PullToRefresh } from './components/PullToRefresh';
@@ -1074,6 +1074,10 @@ export default function App() {
             onUpdateItems={(items) => handleUpdateUserData({ expenseCategories: items })}
             onRenameItem={(oldVal, newVal) => {
               const updates = renameExpenseCategoryInUserData(userData, oldVal, newVal);
+              return handleUpdateUserData(updates);
+            }}
+            onDeleteItem={(cat) => {
+              const updates = removeExpenseCategoryFromUserData(userData, cat);
               return handleUpdateUserData(updates);
             }}
           />

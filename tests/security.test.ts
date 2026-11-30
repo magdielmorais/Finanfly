@@ -48,6 +48,12 @@ import {
 import { generateRecordId } from "../src/utils/id";
 import { parsePtBrNumber, formatPtBrCurrency } from "../src/utils/numberUtils";
 import { getTodayLocalDateStr } from "../src/utils/dateUtils";
+import {
+  buildCategoryMonthLaunchKeySet,
+  getEffectiveMonthlyCategoryBudgets,
+  getEffectiveMonthExpenseBudget,
+  removeExpenseCategoryFromUserData,
+} from "../src/utils/categoryUtils";
 
 describe("FinanFly Schema Safety & Performance Catalog", () => {
   it("contém 26 tabelas incluindo audit_logs, trash_items, user_backups e índices compostos", () => {
@@ -693,3 +699,92 @@ describe("FinanFly Optimistic Version Timestamp Canonicalization", () => {
     );
   });
 });
+
+describe("FinanFly Category & Annual Planning Consistency", () => {
+  it("mantém categoria apagada apenas no histórico do mês com lançamento e remove dos meses atuais/futuros sem lançamentos", () => {
+    const sampleUserData: any = {
+      expenseCategories: ["Alimentação", "Roupas", "Aluguel"],
+      expenses: [
+        // Lançamento real de "Roupas" apenas em Outubro/2026 (mês 9)
+        { id: "e1", date: "2026-10-15", description: "Camisa", value: 120, category: "Roupas" },
+      ],
+      annualPlanning: [
+        {
+          year: 2026,
+          monthlyBudgets: [
+            {
+              month: 9, // Outubro: tem lançamento -> deve preservar no histórico
+              incomeBudget: 5000,
+              expenseBudget: 450,
+              categoryBudgets: [
+                { category: "Alimentação", budgetedValue: 350 },
+                { category: "Roupas", budgetedValue: 100 },
+              ],
+            },
+            {
+              month: 10, // Novembro: sem lançamento -> deve remover
+              incomeBudget: 5000,
+              expenseBudget: 450,
+              categoryBudgets: [
+                { category: "Alimentação", budgetedValue: 350 },
+                { category: "Roupas", budgetedValue: 100 },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const updates = removeExpenseCategoryFromUserData(sampleUserData, "Roupas");
+    assert.deepEqual(updates.expenseCategories, ["Alimentação", "Aluguel"]);
+    assert.ok(updates.annualPlanning);
+
+    const oct = updates.annualPlanning![0].monthlyBudgets[0];
+    const nov = updates.annualPlanning![0].monthlyBudgets[1];
+
+    // Outubro preservado com "Roupas" no histórico
+    assert.equal(oct.expenseBudget, 450);
+    assert.deepEqual(oct.categoryBudgets, [
+      { category: "Alimentação", budgetedValue: 350 },
+      { category: "Roupas", budgetedValue: 100 },
+    ]);
+
+    // Novembro limpo de "Roupas" e total recalculado para 350
+    assert.equal(nov.expenseBudget, 350);
+    assert.deepEqual(nov.categoryBudgets, [
+      { category: "Alimentação", budgetedValue: 350 },
+    ]);
+  });
+
+  it("getEffectiveMonthlyCategoryBudgets e getEffectiveMonthExpenseBudget consideram categoria apagada somente no mês com lançamento", () => {
+    const activeCategories = ["Alimentação", "Aluguel"];
+    const expenses: any[] = [
+      { id: "e1", date: "2026-10-15", description: "Camisa", value: 120, category: "Roupas" },
+    ];
+    const launchKeySet = buildCategoryMonthLaunchKeySet(expenses);
+
+    const octMb = {
+      expenseBudget: 450,
+      categoryBudgets: [
+        { category: "Alimentação", budgetedValue: 350 },
+        { category: "Roupas", budgetedValue: 100 },
+      ],
+    };
+    const novMb = {
+      expenseBudget: 450,
+      categoryBudgets: [
+        { category: "Alimentação", budgetedValue: 350 },
+        { category: "Roupas", budgetedValue: 100 },
+      ],
+    };
+
+    const octEffective = getEffectiveMonthlyCategoryBudgets(2026, 9, octMb.categoryBudgets, activeCategories, launchKeySet);
+    assert.equal(octEffective.length, 2);
+    assert.equal(getEffectiveMonthExpenseBudget(2026, 9, octMb, activeCategories, launchKeySet), 450);
+
+    const novEffective = getEffectiveMonthlyCategoryBudgets(2026, 10, novMb.categoryBudgets, activeCategories, launchKeySet);
+    assert.deepEqual(novEffective, [{ category: "Alimentação", budgetedValue: 350 }]);
+    assert.equal(getEffectiveMonthExpenseBudget(2026, 10, novMb, activeCategories, launchKeySet), 350);
+  });
+});
+
